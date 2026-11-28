@@ -81,6 +81,21 @@ def auto_teach_cut(env):
 FRONT_BLOCK = {0x0: (10, 8), 0x4: (6, 8), 0x8: (8, 6), 0xC: (8, 10)}  # facing: down, up, left, right
 
 
+CUR_MAP_TILESET = 0xD367
+OVERWORLD_TILESET, GYM_TILESET = 0, 7
+CUT_TREE_TILE = {OVERWORLD_TILESET: 0x3D, GYM_TILESET: 0x50}   # the tiles the game's UsedCut checks
+
+
+def is_tree_block(env, block):
+    """True if the 2x2 block holds a cuttable tree (not grass, water or flowers)."""
+    tile = CUT_TREE_TILE.get(env.read_m(CUR_MAP_TILESET))
+    return block is not None and tile is not None and tile in block
+
+
+def tree_in_front(env):
+    return is_tree_block(env, front_block(env, env.read_m(PLAYER_FACING)))
+
+
 def front_block(env, facing):
     """Tile ids of the 2x2 block the player is facing (None if unreadable)."""
     tm = env._read_visible_tile_map()
@@ -117,6 +132,13 @@ def use_cut(env):
     if slot is None:
         _wait(env, env.act_freq - 1); env.pyboy.tick(1, True)
         return "no_cut_pokemon"
+    if not tree_in_front(env):
+        # Nothing cuttable ahead: same outcome as the game's "nothing to cut", but
+        # without spending ~600 frames in menus. (Nov 28: agents that knew Cut
+        # pressed it ~19,000 times a game, halving training speed, and water or
+        # flower animations in front of them were being counted as cut trees.)
+        _wait(env, env.act_freq - 1); env.pyboy.tick(1, True)
+        return "no_effect"
 
     E = WindowEvent
     # Close anything already open (start menu, a finished text box) first.
@@ -154,7 +176,7 @@ def use_cut(env):
     env.pyboy.tick(1, True)  # render the frame the agent will see
     after = front_block(env, facing)
     changed = before is not None and after is not None and before != after
-    if changed and env.get_game_coords() == (x, y, map_n) and env.read_m(IS_IN_BATTLE) == 0:
+    if changed and is_tree_block(env, before) and env.get_game_coords() == (x, y, map_n) and env.read_m(IS_IN_BATTLE) == 0:
         env.trees_cut.add((map_n, x, y, facing))
         return "cut"
     return "no_effect"
