@@ -177,6 +177,9 @@ def use_cut(env):
     after = front_block(env, facing)
     changed = before is not None and after is not None and before != after
     if changed and is_tree_block(env, before) and env.get_game_coords() == (x, y, map_n) and env.read_m(IS_IN_BATTLE) == 0:
-        env.trees_cut.add((map_n, x, y, facing))
+        # Key by the tree's own square, so one tree cut from different sides or
+        # spots counts once (was keyed by where the player stood, Nov 30).
+        dx, dy = {0: (0, 1), 4: (0, -1), 8: (-1, 0), 12: (1, 0)}[facing]
+        env.trees_cut.add((map_n, x + dx, y + dy))
         return "cut"
     return "no_effect"

@@ -236,6 +236,57 @@ class Ladder:
         return meta, (MILESTONES[idx][0] if meta else "base")
 
 
+# --------------------------------------------------------------------------- retirement
+# Once the game has passed a milestone, exploration in areas the story has left
+# behind stops paying: no tile reward, no new-map reward, no first-heal reward
+# at those towns' Pokemon Centers. Story events still pay everywhere.
+#
+# Rule for each list: retire a map only when the main path never needs it again
+# before the next reopen. Maps the path returns through stay open until the last
+# time it's needed (Cerulean, Route 5/6 and the Underground Path are walked again
+# from Vermilion to Rock Tunnel, so they retire at Rock Tunnel). Maps split by an
+# obstacle (Route 2 by the forest, Route 4 by Mt. Moon) retire only once both
+# sides are behind. Cumulative: retiring at milestone N stays retired after N.
+# Map ids: map_lookup.py.
+RETIRE_AFTER = {
+    "03_viridian_forest": {0x00, 0x25, 0x26, 0x27, 0x28,            # Pallet + houses + Oak's Lab
+                           0x0C,                                    # Route 1
+                           0x01, 0x29, 0x2A, 0x2B, 0x2C,            # Viridian + center/mart/houses (not the gym)
+                           0x21, 0x30},                             # Route 22, Route 2 trade house
+    "04_pewter":          {0x0D, 0x2E, 0x2F, 0x31, 0x32, 0x33},     # Route 2, its gates, Diglett entrance, the forest
+    "05_boulder_badge":   {0x34, 0x35, 0x36, 0x37, 0x38, 0x39},     # Museum, Pewter Gym, Pewter houses/mart
+    "06_mt_moon":         {0x02, 0x3A, 0x0E},                       # Pewter, its center, Route 3
+    "07_out_of_mt_moon":  {0x3B, 0x3C, 0x3D, 0x44},                 # Mt. Moon floors, Mt. Moon center
+    "08_cerulean":        {0x0F},                                   # Route 4
+    "09_cascade_badge":   {0x41, 0x42, 0x3F, 0x43},                 # Cerulean Gym, bike shop, trade house, mart
+    "10_ss_ticket":       {0x23, 0x24, 0x58},                       # Routes 24/25, Bill's house
+    "11_vermilion":       {0x46, 0x48, 0x49},                       # Saffron gates (blocked), Daycare
+    "13_hm01":            {0x5E, 0x5F, 0x60, 0x61, 0x62, 0x63,      # Dock + S.S. Anne
+                           0x64, 0x65, 0x66, 0x67, 0x68},
+    "15_thunder_badge":   {0x5C, 0x5A, 0x5B, 0x5D},                 # Vermilion Gym, fan club, mart, house
+    "16_rock_tunnel":     {0x05, 0x59, 0x11, 0x47, 0x4A, 0x4B,      # Vermilion + center, Route 6, Underground Path,
+                           0x77, 0x10, 0x03, 0x40, 0x3E, 0x45,      # Route 5, Cerulean + center + trashed house,
+                           0x14, 0x16, 0x54, 0x55, 0x56},           # Route 9, Route 11 + gates + Diglett exit
+    "17_lavender":        {0x52, 0xE8, 0x51, 0x15},                 # Rock Tunnel floors + center, Route 10
+}
+# Late-game returns: the 8th gym is in Viridian, Victory Road is past Route 22/23.
+REOPEN_AT = {
+    "29_volcano_badge": {0x01, 0x29, 0x2A, 0x2D},                   # Viridian + center/mart/gym
+    "30_earth_badge":   {0x21, 0x22},                               # Routes 22, 23
+}
+
+
+def retired_maps(highest_index):
+    """Maps whose exploration no longer pays once milestone #highest_index (0-based) is passed."""
+    keys = [k for k, _, _ in MILESTONES]
+    retired = set()
+    for i in range(highest_index + 1):
+        k = keys[i]
+        retired |= RETIRE_AFTER.get(k, set())
+        retired -= REOPEN_AT.get(k, set())
+    return frozenset(retired)
+
+
 class MilestoneTracker:
     """Lives inside one environment: detects milestones and makes saves."""
 
@@ -281,6 +332,7 @@ class MilestoneTracker:
                      if i <= start_idx or self._safe(check)}
         self.pending = {}
         self.reached_this_run = set()
+        self._sync_retired()
         # Preload where this save's line of agents has already been
         meta = getattr(self, "start_meta", None)
         if meta and self.start_key != "base":
@@ -289,6 +341,12 @@ class MilestoneTracker:
                     self.env.apply_lineage(z["coords"], z["maps"])
             except Exception as e:
                 print(f"[milestone] agent {self.env.agent_id}: no lineage loaded ({e})")
+
+    def _sync_retired(self):
+        h = self.highest
+        if getattr(self, "_retired_for", None) != h:
+            self._retired_for = h
+            self.env.retired_maps = retired_maps(h)
 
     def _safe(self, check):
         try:
@@ -323,6 +381,7 @@ class MilestoneTracker:
                     continue
                 self.pending[i] = e.step_count
                 self.reached_this_run.add(i)
+                self._sync_retired()
             # Reached: save at the first good moment (out of battle, healthy enough)
             if self.good_moment():
                 self._save(i, key, label)

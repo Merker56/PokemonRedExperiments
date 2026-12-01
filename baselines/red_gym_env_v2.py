@@ -503,7 +503,9 @@ class RedGymEnv(Env):
         self.seen_coords = {}
         self.inherited_tiles = 0
         self.rewarded_tiles = 0           # new tiles that count for the "exp" reward
-        self.no_tile_reward_maps = set()  # maps where new tiles pay nothing (see apply_lineage)
+        self.rewarded_maps = 0            # new maps that count for the "maps" reward
+        if not hasattr(self, "retired_maps"):
+            self.retired_maps = frozenset()  # set by the milestone tracker (milestones.retired_maps)
 
     def apply_lineage(self, coords, maps):
         """Starting from a milestone save: mark everything its line of agents already
@@ -517,17 +519,10 @@ class RedGymEnv(Env):
                 self.explore_map[gy, gx] = 255
         self.maps_visited.update(int(m) for m in maps.tolist())
         self.inherited_tiles = len(self.seen_coords)
-        # The fastest route to a milestone is a thin path, so the towns behind it
-        # still have thousands of unwalked tiles. Agents started past Mt. Moon walked
-        # back to Pallet for those (~1,600 tiles each, Nov 24). New tiles now pay only
-        # on maps this line of agents has never been to, plus where the save is:
-        # its own map AND the outdoor map around it (wLastMap, 0xD365, the map you
-        # return to when leaving a building). Without the second, agents saved in
-        # Cerulean Gym got nothing for exploring Cerulean City and never found its
-        # exits (Nov 26).
-        _, _, here = self.get_game_coords()
-        around = self.read_m(0xD365)
-        self.no_tile_reward_maps = {int(m) for m in maps.tolist()} - {int(here), int(around)}
+        # Areas the story has left behind stop paying through milestone retirement
+        # (milestones.RETIRE_AFTER), the same rule for every agent, ladder start or
+        # not. (Replaces the Nov 24-26 rule that blocked every map in the save's
+        # lineage, which also blocked towns still on the path, like Cerulean.)
 
     def full_screen(self):
         """Full-size current screen for check-in reports. (A separate name from
@@ -823,7 +818,7 @@ class RedGymEnv(Env):
         #coord_string = f"x:{x_pos} y:{y_pos} m:{map_n}"
         # Change self.seen_coords to use tuple keys instead of strings
         coord_key = (x_pos, y_pos, map_n)  # Faster than string formatting
-        if coord_key not in self.seen_coords and map_n not in self.no_tile_reward_maps:
+        if coord_key not in self.seen_coords and map_n not in self.retired_maps:
             self.rewarded_tiles += 1
         self.seen_coords[coord_key] = self.step_count
 
@@ -855,11 +850,12 @@ class RedGymEnv(Env):
             # Add new map to visited set if not seen before
             if current_map not in self.maps_visited:
                 self.maps_visited.add(current_map)
+                if current_map not in self.retired_maps:
+                    self.rewarded_maps += 1
         
         # Flat reward per new map (REWARDS["new_map"]); the old escalating curve
         # (20/30/50/75) is kept below for reference.
-        maps_discovered = len(self.maps_visited)
-        total_reward = REWARDS["new_map"] * maps_discovered
+        total_reward = REWARDS["new_map"] * self.rewarded_maps
         # if maps_discovered <= 5: total_reward = 20 * maps_discovered
         # elif maps_discovered <= 10: total_reward = 100 + (30 * (maps_discovered - 5))
         # elif maps_discovered <= 15: total_reward = 250 + (50 * (maps_discovered - 10))
@@ -1466,7 +1462,8 @@ class RedGymEnv(Env):
             self.centers_used = {respawn}
         elif respawn not in self.centers_used:
             self.centers_used.add(respawn)
-            self.total_healing_rew += 1
+            if respawn not in self.retired_maps:   # no pay for centers in towns left behind
+                self.total_healing_rew += 1
         if self.read_m(0xD163) == self.party_size:
             # if health increased and party size did not change
             if cur_health > self.last_health:
