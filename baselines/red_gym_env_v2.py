@@ -76,8 +76,11 @@ class CutState(Enum):
 
 event_flags_start = 0xD747
 event_flags_end = 0xD7F6 # This must be the MAX value for the obs space definition
-event_flags_reward_end = 0xD887  # end of wEventFlags (exclusive): the REWARD counts every event flag;
-                                 # event_flags_end above stays as the observation size
+event_flags_reward_end = 0xD887  # end of wEventFlags (exclusive): the REWARD counts every event flag
+event_flags_obs_end = 0xD887     # ...and since Dec 1 the policy SEES every event flag too (2,560 bits).
+                                 # Before, it saw only 0xD747-0xD760 until 4 badges, so late-game
+                                 # progress (S.S. Anne, Rock Tunnel, Silph Scope...) was invisible to it.
+                                 # Old checkpoints load through model_surgery.py.
 museum_ticket = (0xD754, 0)
 
 class RedGymEnv(Env):
@@ -156,7 +159,7 @@ class RedGymEnv(Env):
         self.reset_count = 0
         self.all_runs = []
         self.reward_cache = {}
-        self.cached_event_bits = np.zeros((event_flags_end - event_flags_start) * 8, dtype=np.int8)
+        self.cached_event_bits = np.zeros((event_flags_obs_end - event_flags_start) * 8, dtype=np.int8)
         self.can_cut_badge = False
         self.can_cut_move = False
         self.menu_check_complete = False
@@ -297,7 +300,7 @@ class RedGymEnv(Env):
                 "health": spaces.Box(low=0, high=1),
                 "level": spaces.Box(low=-1, high=1, shape=(self.enc_freqs,)),
                 "badges": spaces.MultiBinary(8),
-                "events": spaces.MultiBinary((event_flags_end - event_flags_start) * 8),
+                "events": spaces.MultiBinary((event_flags_obs_end - event_flags_start) * 8),
                 "map": spaces.Box(low=0, high=255, shape=(
                     self.coords_pad*4,self.coords_pad*4, 1), dtype=np.uint8),
                 "recent_actions": spaces.MultiDiscrete([len(self.valid_actions) + 1] * self.frame_stacks),
@@ -504,6 +507,10 @@ class RedGymEnv(Env):
         self.inherited_tiles = 0
         self.rewarded_tiles = 0           # new tiles that count for the "exp" reward
         self.rewarded_maps = 0            # new maps that count for the "maps" reward
+        self.event_known = None           # event flags already seen this episode (set lazily)
+        self.paid_events = 0              # newly set event flags that paid
+        if not hasattr(self, "retired_event_mask"):
+            self.retired_event_mask = np.zeros(event_flags_reward_end - event_flags_start, dtype=np.uint8)
         if not hasattr(self, "retired_maps"):
             self.retired_maps = frozenset()  # set by the milestone tracker (milestones.retired_maps)
 
@@ -1155,10 +1162,8 @@ class RedGymEnv(Env):
         return bin(256 + self.read_m(addr))[-bit - 1] == "1"
 
     def _refresh_event_bits_cache(self):
-        num_badges = self.get_badges()
-        end_addr = self.event_flags_end_short if num_badges < 4 else event_flags_end
         bytes_array = np.array(
-            [self.read_m(addr) for addr in range(event_flags_start, end_addr)],
+            [self.read_m(addr) for addr in range(event_flags_start, event_flags_obs_end)],
             dtype=np.uint8,
         )
         bits = np.unpackbits(bytes_array, bitorder='little').astype(np.int8)
@@ -1363,16 +1368,20 @@ class RedGymEnv(Env):
         return self.extra_string
 
     def get_all_events_reward(self):
-        # adds up all event flags, exclude museum ticket
-        return max(
-            sum([
-                self.bit_count(self.read_m(i))
-                for i in range(event_flags_start, event_flags_reward_end)
-            ])
-            - self.base_event_flags
-            - int(self.read_bit(museum_ticket[0], museum_ticket[1])),
-            0,
-        )
+        """Event flags newly set this episode. Each pays once, except the museum ticket and
+        optional trainers on maps already retired (milestones.retired_event_mask) when the
+        flag gets set. Flags set before retirement keep their points, so there is never a
+        negative step."""
+        cur = np.array(self.pyboy.memory[event_flags_start:event_flags_reward_end], dtype=np.uint8)
+        if self.event_known is None:
+            self.event_known = cur.copy()   # the start state's flags never pay
+            return self.paid_events
+        new = cur & ~self.event_known
+        if new.any():
+            new[museum_ticket[0] - event_flags_start] &= np.uint8(~(1 << museum_ticket[1]) & 0xFF)
+            self.paid_events += int(np.unpackbits(new & ~self.retired_event_mask).sum())
+            self.event_known |= cur
+        return self.paid_events
     
     def _update_reward_cache(self):
         # Lazily initialize base_event_flags once

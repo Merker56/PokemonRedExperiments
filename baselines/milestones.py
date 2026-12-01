@@ -140,6 +140,20 @@ class Archive:
         self.base = base_state_name
         self.root.mkdir(parents=True, exist_ok=True)
 
+    @staticmethod
+    def rank(m):
+        """Sound saves first, then fastest. Ranking by speed alone picked fragile saves
+        whose line of agents never healed, so a loss sent them back to a far-away center
+        (19 of 24 late-game agents on Route 4 by Mt. Moon, Nov 27). A save is sound if
+        its respawn point (last center used) is in a town not yet retired at this
+        milestone, and its team is at >= half HP."""
+        keys = [k for k, _, _ in MILESTONES]
+        respawn = m.get("respawn")
+        far = (respawn is not None and m.get("milestone") in keys
+               and respawn in retired_maps(keys.index(m["milestone"])))
+        weak = m.get("hp_fraction", 1.0) < 0.5
+        return (int(far) + int(weak), m["total_steps"])
+
     def saves(self, key):
         out = []
         for meta in (self.root / key).glob("*.json"):
@@ -154,7 +168,7 @@ class Archive:
                 m["state_path"] = str(state)
                 m["lineage_path"] = str(lineage)
                 out.append(m)
-        return sorted(out, key=lambda m: m["total_steps"])
+        return sorted(out, key=self.rank)
 
     def best(self, key, k=2):
         return self.saves(key)[:k]
@@ -167,8 +181,8 @@ class Archive:
         folder = self.root / key
         folder.mkdir(parents=True, exist_ok=True)
         existing = self.saves(key)
-        if len(existing) >= keep and meta["total_steps"] >= existing[keep - 1]["total_steps"]:
-            return False  # slower than everything we keep; not worth storing
+        if len(existing) >= keep and self.rank(meta) >= self.rank(existing[keep - 1]):
+            return False  # worse than everything we keep; not worth storing
         name = f"{meta['total_steps']:012d}_a{meta['agent']:02d}_{uuid.uuid4().hex[:6]}"
         meta = dict(meta, format=SAVE_FORMAT)
         buf = io.BytesIO()
@@ -176,7 +190,7 @@ class Archive:
         _atomic_write(folder / f"{name}.lineage.npz", buf.getvalue())
         _atomic_write(folder / f"{name}.state", state_bytes)
         _atomic_write(folder / f"{name}.json", json.dumps(meta, indent=1), mode="w")  # last: marks it complete
-        for old in self.saves(key)[keep:]:  # prune the slowest
+        for old in self.saves(key)[keep:]:  # prune the worst-ranked
             for suffix in (".json", ".state", ".lineage.npz"):
                 try:
                     Path(old["state_path"]).with_suffix(suffix).unlink()
@@ -276,6 +290,46 @@ REOPEN_AT = {
 }
 
 
+# Optional trainers on retired maps stop paying too (their "Beat ... Trainer" event
+# flags), so un-fought trainers behind the frontier don't pull agents backward
+# (Route 9/10 trainers drew Rock Tunnel agents back, Nov 30). Gym leaders and
+# story events are never retired. Names come from events.json.
+TRAINER_MAP = {
+    "Route 3": 0x0E, "Route 4": 0x0F, "Route 6": 0x11, "Route 9": 0x14, "Route 10": 0x15,
+    "Route 11": 0x16, "Route 24": 0x23, "Route 25": 0x24, "Viridian Forest": 0x33,
+    "Mt Moon 1": 0x3B, "Mt Moon 3": 0x3D, "Pewter Gym": 0x36, "Cerulean Gym": 0x41,
+    "Vermilion Gym": 0x5C, "Rock Tunnel 1": 0x52, "Rock Tunnel 2": 0xE8,
+    "Ss Anne 5": 0x66, "Ss Anne 8": 0x66, "Ss Anne 9": 0x66, "Ss Anne 10": 0x66,
+}
+EVENT_FLAGS_START, EVENT_FLAGS_END = 0xD747, 0xD887
+
+
+def _trainer_events():
+    """[(byte offset from 0xD747, bit mask, map id)] for trainers on maps we can retire."""
+    import re
+    path = Path(__file__).with_name("events.json")
+    out = []
+    for key, name in json.loads(path.read_text()).items():
+        m = re.match(r"Beat (.*?) ?Trainer", name)
+        if not m or m.group(1).strip() not in TRAINER_MAP:
+            continue
+        addr, bit = key.split("-")
+        out.append((int(addr, 16) - EVENT_FLAGS_START, 1 << int(bit), TRAINER_MAP[m.group(1).strip()]))
+    return out
+
+
+TRAINER_EVENTS = _trainer_events()
+
+
+def retired_event_mask(retired):
+    """Bytes over the event flags: bits that don't pay because their trainer's map is retired."""
+    mask = np.zeros(EVENT_FLAGS_END - EVENT_FLAGS_START, dtype=np.uint8)
+    for off, bit, map_id in TRAINER_EVENTS:
+        if map_id in retired:
+            mask[off] |= bit
+    return mask
+
+
 def retired_maps(highest_index):
     """Maps whose exploration no longer pays once milestone #highest_index (0-based) is passed."""
     keys = [k for k, _, _ in MILESTONES]
@@ -347,6 +401,7 @@ class MilestoneTracker:
         if getattr(self, "_retired_for", None) != h:
             self._retired_for = h
             self.env.retired_maps = retired_maps(h)
+            self.env.retired_event_mask = retired_event_mask(self.env.retired_maps)
 
     def _safe(self, check):
         try:
@@ -415,6 +470,7 @@ class MilestoneTracker:
             "started_from": self.start_key,
             "agent": int(e.agent_id),
             "hp_fraction": round(float(e.read_hp_fraction()), 2),
+            "respawn": int(e.read_m(0xD719)),   # town of the last Pokemon Center used
             "levels": [int(e.read_m(a)) for a in (0xD18C, 0xD1B8, 0xD1E4, 0xD210, 0xD23C, 0xD268)][: e.read_m(0xD163)],
             "badges": int(e.get_badges()),
             "base_state": self.archive.base,

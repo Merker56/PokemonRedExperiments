@@ -260,7 +260,16 @@ if __name__ == "__main__":
     if checkpoint is not None and checkpoint.exists():
         print(f"\nloading checkpoint {checkpoint}")
         try:
-            model = PPO.load(str(checkpoint), env=env, device="cuda")
+            try:
+                model = PPO.load(str(checkpoint), env=env, device="cuda")
+            except ValueError as e:
+                if "space" not in str(e).lower():
+                    raise
+                # The observation grew (Dec 1: all event flags). Carry the policy over.
+                from model_surgery import load_with_grown_obs
+                model = load_with_grown_obs(
+                    checkpoint, env, device="cuda", verbose=1, n_steps=train_steps_batch, batch_size=512,
+                    n_epochs=1, gamma=0.997, ent_coef=0.02, tensorboard_log=sess_path)
         except Exception as e:
             # e.g. a checkpoint from before USE CUT was added (7 actions, now 8)
             print(f"\nCould not load {checkpoint} ({e}); starting fresh instead.")
