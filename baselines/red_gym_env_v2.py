@@ -20,7 +20,7 @@ from pyboy.utils import WindowEvent
 
 from global_map import local_to_global, GLOBAL_MAP_SHAPE
 from map_lookup import MapIds
-from milestones import Archive, Ladder, MilestoneTracker
+from milestones import Archive, Ladder, MilestoneTracker, level_targets
 import cut_action
 
 # ============================================================================
@@ -36,7 +36,9 @@ REWARDS = {
     "new_map":           2,    # each new map (town, route, building). Was April's escalating 20/30/50/75,
                                # which made maps ~70% of all points at Vermilion (Nov 23)
     # revisit: April's get_revisit_penalty + get_immediate_revisit_penalty
-    "level":             3,    # per level of the team's 3 strongest Pokemon (see get_levels_reward).
+    "level":             3,    # per level gained by the team's 3 strongest Pokemon (see get_levels_reward)
+    "level_below_target": 8,   # ...while the lead/second is below its target for the next big fight
+                               # (milestones.LEVEL_TARGETS, Dec 3). Before: 3 per level, top 3 kinds.
                                # Was 1 per level summed over every kind ever owned, so catching new
                                # kinds used up the level points and Bulbasaur stayed L6 (Nov 23)
     "caught":            2,    # each Pokemon caught
@@ -440,6 +442,8 @@ class RedGymEnv(Env):
         self.max_opponent_level = 0
         self.max_event_rew = 0
         self.max_level_rew = 0
+        self.best_party_levels = None   # best lead / 2nd / 3rd levels this episode (set lazily)
+        self.level_points = 0.0
         self.last_health = 1
         self.last_power = 0
         self.total_healing_rew = 0      # Pokemon Centers used for the first time this episode
@@ -1273,18 +1277,35 @@ class RedGymEnv(Env):
             # Ensure party_info is at least an empty dict if error occurs
             self.party_info = {}
 
-    def get_levels_reward(self): 
-        ## Do this by taking the max for each pokemon encountered
-        self.store_pokemon_levels()
+    def get_levels_reward(self):
+        """Points for levels gained by the party's strongest, second and third Pokemon.
+        Each level pays REWARDS["level_below_target"] while that Pokemon is at or below
+        its target for the next big fight (lead and second only; milestones.LEVEL_TARGETS),
+        REWARDS["level"] otherwise. Uses the actual party, so an evolution isn't counted
+        twice, and pays each level once at the rate in force when it was gained, so the
+        total never drops."""
+        self.store_pokemon_levels()      # still feeds stats and the check-ins
         self.update_pokemon_info()
-        # The 3 strongest kinds (each at its best level), minus the starter's 6. A weak
-        # new catch adds nothing once three stronger Pokemon exist. Full value up to 90
-        # levels above the start (three Pokemon around L36), half after that.
-        top3 = sorted(self.pokemon_levels.values(), reverse=True)[:3]
-        level_sum = max(sum(top3) - 6, 0)
-        scaled = level_sum if level_sum <= 90 else 90 + (level_sum - 90) / 2
-        self.max_level_rew = max(self.max_level_rew, scaled)
-        return self.max_level_rew
+        n = min(self.read_m(0xD163), 6)
+        party = sorted((self.read_m(a) for a in (0xD18C, 0xD1B8, 0xD1E4, 0xD210, 0xD23C, 0xD268)[:n]),
+                       reverse=True)
+        cur = (party + [0, 0, 0])[:3]
+        if self.best_party_levels is None:          # start state's levels never pay
+            self.best_party_levels = list(cur)
+            return self.level_points
+        try:
+            lead_t, second_t = level_targets(self.milestones.highest)
+        except Exception:
+            lead_t, second_t = 0, 0
+        targets = (lead_t, second_t, 0)
+        for i in range(3):
+            if cur[i] > self.best_party_levels[i]:
+                for lvl in range(self.best_party_levels[i] + 1, cur[i] + 1):
+                    self.level_points += (REWARDS["level_below_target"] if lvl <= targets[i]
+                                          else REWARDS["level"])
+                self.best_party_levels[i] = cur[i]
+        self.max_level_rew = self.level_points
+        return self.level_points
 
     def get_badges(self):
         return self.bit_count(self.read_m(0xD356))
@@ -1426,7 +1447,7 @@ class RedGymEnv(Env):
         milestones_reached = len(self.milestones.reached_this_run) if self.milestones is not None else 0
         state_scores = {
             "event": k * event_reward * R["event"],
-            "level": k * level_reward * R["level"],
+            "level": k * level_reward,
             "heal": k * self.total_healing_rew * R["heal"],
             "dead": k * self.died_count * R["death"],
             "badge": k * self.get_badges() * R["badge"],

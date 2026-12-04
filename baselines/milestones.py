@@ -142,7 +142,7 @@ class Archive:
 
     @staticmethod
     def rank(m):
-        """Sound saves first, then fastest. Ranking by speed alone picked fragile saves
+        """Sound saves first, then ready ones (lead at the next level target), then fastest. Ranking by speed alone picked fragile saves
         whose line of agents never healed, so a loss sent them back to a far-away center
         (19 of 24 late-game agents on Route 4 by Mt. Moon, Nov 27). A save is sound if
         its respawn point (last center used) is in a town not yet retired at this
@@ -152,7 +152,12 @@ class Archive:
         far = (respawn is not None and m.get("milestone") in keys
                and respawn in retired_maps(keys.index(m["milestone"])))
         weak = m.get("hp_fraction", 1.0) < 0.5
-        return (int(far) + int(weak), m["total_steps"])
+        # Then saves whose lead is already strong enough for the next fight (Dec 3),
+        # so agents start the next stretch ready for it, then the fastest.
+        unready = 0
+        if m.get("milestone") in keys and m.get("levels"):
+            unready = int(max(m["levels"]) < level_targets(keys.index(m["milestone"]))[0])
+        return (int(far) + int(weak), unready, m["total_steps"])
 
     def saves(self, key):
         out = []
@@ -328,6 +333,28 @@ def retired_event_mask(retired):
         if map_id in retired:
             mask[off] |= bit
     return mask
+
+
+# --------------------------------------------------------------------------- level targets
+# How strong the team should be for the next big fight (Dec 3). Level points pay
+# much more while the lead (strongest) and second-strongest Pokemon are below
+# these, so agents train BEFORE walking into the next gym or trainer gauntlet.
+# (next goal reached at milestone, lead target, second target)
+LEVEL_TARGETS = [
+    ("05_boulder_badge", 13, 7),    # Brock: Bulbasaur learns Vine Whip at 13
+    ("09_cascade_badge", 20, 14),   # Route 3, Mt. Moon, Misty (Starmie L21)
+    ("15_thunder_badge", 24, 18),   # Lt. Surge (Raichu L24)
+    (None,               30, 24),   # after that (Erika's Vileplume L29); revisit later
+]
+
+
+def level_targets(highest_index):
+    """(lead target, second target) for the next goal after milestone #highest_index (0-based)."""
+    keys = [k for k, _, _ in MILESTONES]
+    for goal, lead, second in LEVEL_TARGETS:
+        if goal is None or highest_index < keys.index(goal):
+            return lead, second
+    return LEVEL_TARGETS[-1][1:]
 
 
 def retired_maps(highest_index):
