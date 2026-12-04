@@ -36,9 +36,14 @@ REWARDS = {
     "new_map":           2,    # each new map (town, route, building). Was April's escalating 20/30/50/75,
                                # which made maps ~70% of all points at Vermilion (Nov 23)
     # revisit: April's get_revisit_penalty + get_immediate_revisit_penalty
-    "level":             3,    # per level gained by the team's 3 strongest Pokemon (see get_levels_reward)
-    "level_below_target": 8,   # ...while the lead/second is below its target for the next big fight
-                               # (milestones.LEVEL_TARGETS, Dec 3). Before: 3 per level, top 3 kinds.
+    # Levels (Dec 4): paid only when a Pokemon already on the team levels up, by its rank
+    # in the party at that moment. Below = at or below its target for the next big fight
+    # (milestones.LEVEL_TARGETS). Ranks 4-6 earn nothing. A catch earns no level points.
+    "level_lead_below":  10,   # strongest Pokemon, at or below the lead target
+    "level_lead":         4,   # strongest Pokemon, above it
+    "level_second_below": 6,   # second strongest, at or below the second target
+    "level_second":       2,   # second strongest, above it
+    "level_third":        2,   # third strongest
                                # Was 1 per level summed over every kind ever owned, so catching new
                                # kinds used up the level points and Bulbasaur stayed L6 (Nov 23)
     "caught":            2,    # each Pokemon caught
@@ -442,7 +447,7 @@ class RedGymEnv(Env):
         self.max_opponent_level = 0
         self.max_event_rew = 0
         self.max_level_rew = 0
-        self.best_party_levels = None   # best lead / 2nd / 3rd levels this episode (set lazily)
+        self.prev_party = None          # [(species, level)] at the last level check (set lazily)
         self.level_points = 0.0
         self.last_health = 1
         self.last_power = 0
@@ -1278,32 +1283,43 @@ class RedGymEnv(Env):
             self.party_info = {}
 
     def get_levels_reward(self):
-        """Points for levels gained by the party's strongest, second and third Pokemon.
-        Each level pays REWARDS["level_below_target"] while that Pokemon is at or below
-        its target for the next big fight (lead and second only; milestones.LEVEL_TARGETS),
-        REWARDS["level"] otherwise. Uses the actual party, so an evolution isn't counted
-        twice, and pays each level once at the rate in force when it was gained, so the
-        total never drops."""
+        """Points for levels GAINED by Pokemon already on the team, at a rate set by the
+        Pokemon's rank in the party when it levels: the lead earns the most, the second
+        less, the third a little, the rest nothing (REWARDS["level_*"]). The lead and
+        second earn their higher rate while at or below their target for the next big
+        fight (milestones.LEVEL_TARGETS). A Pokemon that joins (catch, withdraw, swap)
+        is recorded with no points; an evolution counts as the same Pokemon. Before
+        Dec 4 a first catch filled the empty "second" slot from level 0 at the boosted
+        rate (a wild L6 Pidgey paid 48 points, more than training Bulbasaur 6 -> 13)."""
         self.store_pokemon_levels()      # still feeds stats and the check-ins
         self.update_pokemon_info()
         n = min(self.read_m(0xD163), 6)
-        party = sorted((self.read_m(a) for a in (0xD18C, 0xD1B8, 0xD1E4, 0xD210, 0xD23C, 0xD268)[:n]),
-                       reverse=True)
-        cur = (party + [0, 0, 0])[:3]
-        if self.best_party_levels is None:          # start state's levels never pay
-            self.best_party_levels = list(cur)
+        species = [self.read_m(0xD164 + i) for i in range(n)]
+        levels = [self.read_m(a) for a in (0xD18C, 0xD1B8, 0xD1E4, 0xD210, 0xD23C, 0xD268)[:n]]
+        cur = list(zip(species, levels))
+        prev, self.prev_party = self.prev_party, cur
+        if prev is None:                 # the start state's team never pays
             return self.level_points
         try:
             lead_t, second_t = level_targets(self.milestones.highest)
         except Exception:
             lead_t, second_t = 0, 0
-        targets = (lead_t, second_t, 0)
-        for i in range(3):
-            if cur[i] > self.best_party_levels[i]:
-                for lvl in range(self.best_party_levels[i] + 1, cur[i] + 1):
-                    self.level_points += (REWARDS["level_below_target"] if lvl <= targets[i]
-                                          else REWARDS["level"])
-                self.best_party_levels[i] = cur[i]
+        R = REWARDS
+        for i, (sp, lv) in enumerate(cur):
+            if i >= len(prev):
+                continue                 # new to the team: no level points
+            psp, plv = prev[i]
+            same = sp == psp or (lv >= plv and lv - plv <= 2)   # same Pokemon, or it evolved
+            if not same or lv <= plv:
+                continue
+            for new_lv in range(plv + 1, lv + 1):
+                rank = sum(1 for j, (_, other) in enumerate(cur) if j != i and other > new_lv)
+                if rank == 0:
+                    self.level_points += R["level_lead_below"] if new_lv <= lead_t else R["level_lead"]
+                elif rank == 1:
+                    self.level_points += R["level_second_below"] if new_lv <= second_t else R["level_second"]
+                elif rank == 2:
+                    self.level_points += R["level_third"]
         self.max_level_rew = self.level_points
         return self.level_points
 
